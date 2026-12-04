@@ -1,7 +1,7 @@
 """Render native USD time samples through Isaac Sim RTX and encode an MP4."""
 
 FPS, DURATION = 50, 60.0
-import argparse, ctypes, subprocess
+import argparse, ctypes, json, subprocess
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
@@ -16,6 +16,10 @@ p.add_argument("--still-times", type=float, nargs="+", default=[0, 12, 34.5, 51,
 p.add_argument("--still-dir", type=Path, default=root / "renders")
 p.add_argument("--stage", default=str(root / "ConveyorCell.usdc"))
 p.add_argument("--movie", type=Path)
+p.add_argument(
+    "--batch-ranges", type=Path,
+    help="JSON list of [first, stop, output.mp4] ranges for one path-traced camera",
+)
 p.add_argument("--path-tracing", action="store_true")
 p.add_argument(
     "--sharp",
@@ -41,6 +45,17 @@ first_frame = round(args.start * args.fps)
 count = round(args.end * args.fps) - first_frame
 if count < 1:
     p.error("The selected interval contains no output frames.")
+batch = []
+if args.batch_ranges:
+    if (not args.path_tracing or args.sharp or args.stills or args.movie
+            or args.ending_frames or args.start != 0 or args.end != DURATION):
+        p.error("Batch ranges require the full path-traced movie preset.")
+    for first, stop, filename in json.loads(args.batch_ranges.read_text(encoding="utf8")):
+        if type(first) is not int or type(stop) is not int or not 0 <= first < stop <= count:
+            p.error("Invalid half-open batch range.")
+        batch.append((first, stop, Path(filename)))
+    if not batch or len({path.resolve() for _, _, path in batch}) != len(batch):
+        p.error("Batch jobs require unique movie destinations.")
 from isaacsim import SimulationApp
 
 app = SimulationApp(
@@ -93,6 +108,8 @@ if args.comparison_ending:
     first_frame, stop = args.ending_frames or (0, ENDING_FRAMES)
     if not 0 <= first_frame < stop <= ENDING_FRAMES:
         p.error("The requested frame range falls outside the comparison ending.")
+    if any(end > ENDING_FRAMES for _, end, _ in batch):
+        p.error("A batch range exceeds the comparison ending.")
     count = stop - first_frame
 settings.set("/rtx/post/tonemap/op", 4)
 settings.set("/rtx/post/tonemap/filmIso", 600.0)
@@ -119,6 +136,8 @@ rgb = None
 
 def prepare_annotator():
     global product, rgb
+    if rgb is not None:
+        return
     rep.orchestrator.set_capture_on_play(False)
     product = rep.create.render_product(
         args.camera, (args.width, args.height), name="Shot"
@@ -214,12 +233,42 @@ def pipelined(times):
         raise RuntimeError("Missing queued render")
 
 
+def deformed_shutter_ticks():
+    # A subframe-baked release counters the departing wrist in vertex space.
+    # RTX velocity extrapolation treats the mesh and its rotating parent
+    # separately. Sample the actual composed USD pose during these exposures.
+    ticks = set()
+    parcels = stage.GetPrimAtPath("/World/Parcels")
+    if not parcels:
+        return ticks
+    for parcel in parcels.GetChildren():
+        shell = parcel.GetChild("Shell")
+        if shell:
+            for t in shell.GetAttribute("points").GetTimeSamples():
+                if t != int(t):
+                    ticks.update(range(int(t) - 1, int(t) + 4))
+    return ticks
+
+
+def sample_exposure(t, exposure):
+    levels = np.arange(256, dtype=np.float32) / 255
+    linear = np.where(levels <= 0.04045, levels / 12.92, ((levels + 0.055) / 1.055) ** 2.4)
+    total = np.zeros((args.height, args.width, 3), dtype=np.float32)
+    for offset in (-0.375, -0.125, 0.125, 0.375):
+        total += linear[get(np.clip(t + offset * exposure, 0, DURATION - 1 / FPS))]
+    total *= 0.25
+    srgb = np.where(total <= 0.0031308, 12.92 * total, 1.055 * total ** (1 / 2.4) - 0.055)
+    return np.rint(srgb * 255).astype(np.uint8)
+
+
 def render_frames(count):
     if args.path_tracing and not args.sharp:
         prepare_annotator()
         settings.set("/omni/replicator/captureMotionBlur", True)
         settings.set("/omni/replicator/pathTracedMotionBlurSubSamples", 4)
         exposure = 0.020
+        sampled_ticks = deformed_shutter_ticks()
+        sample_mode = False
         first_time = (
             source_frame(first_frame) if args.comparison_ending else first_frame
         ) / args.fps
@@ -234,6 +283,13 @@ def render_frames(count):
             t = (
                 source_frame(first_frame + i) if args.comparison_ending else first_frame + i
             ) / args.fps
+            sample_now = round(t * FPS) in sampled_ticks
+            if sample_now != sample_mode:
+                settings.set("/omni/replicator/captureMotionBlur", not sample_now)
+                sample_mode = sample_now
+            if sample_now:
+                yield sample_exposure(t, exposure)
+                continue
             timeline.set_current_time(max(0, t - exposure * 0.5))
             timeline.commit()
             rep.orchestrator.step(delta_time=exposure)
@@ -329,28 +385,10 @@ def render_frames(count):
         yield get((first_frame + i) / args.fps)
 
 
-if args.stills:
-    prepare_annotator()
-    for t in args.still_times:
-        img = get(t)
-        Image.fromarray(img).save(
-            args.still_dir / f"{args.camera.rsplit(chr(47), 1)[-1]}_{t:g}.jpg",
-            quality=95,
-        )
-        print("CHECK", t, img.mean(), flush=True)
-else:
+def movie(destination, count):
     ffmpeg = next(
         (root / ".venv/Lib/site-packages/imageio_ffmpeg/binaries").glob("ffmpeg*.exe")
     )
-    if args.movie is None:
-        name = (
-            ".comparison/ending_native.mp4"
-            if args.comparison_ending
-            else "conveyor-sim-60s.mp4"
-        )
-        destination = root / "renders" / name
-    else:
-        destination = args.movie
     destination.parent.mkdir(parents=True, exist_ok=True)
     tmp = destination.with_name(destination.stem + ".partial.mp4")
     enc = subprocess.Popen(
@@ -397,6 +435,24 @@ else:
     if enc.wait():
         raise RuntimeError("Encoding failed")
     tmp.replace(destination)
+
+
+if args.stills:
+    prepare_annotator()
+    for t in args.still_times:
+        img = get(t)
+        Image.fromarray(img).save(
+            args.still_dir / f"{args.camera.rsplit(chr(47), 1)[-1]}_{t:g}.jpg",
+            quality=95,
+        )
+        print("CHECK", t, img.mean(), flush=True)
+elif batch:
+    for first_frame, stop, path in batch:
+        print("BATCH", first_frame, stop, path, flush=True)
+        movie(path, stop - first_frame)
+else:
+    default = ".comparison/ending_native.mp4" if args.comparison_ending else "conveyor-sim-60s.mp4"
+    movie(args.movie or root / "renders" / default, count)
 print("RENDER COMPLETE", flush=True)
 if product is not None:
     rgb.detach(product)

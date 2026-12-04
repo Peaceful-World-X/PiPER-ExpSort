@@ -5,6 +5,7 @@ from functools import lru_cache
 import numpy as np
 from parcel_routes import ASSETS, FPS, PAD, PINCH_Z, TABLE, ease
 from pxr import UsdGeom, UsdShade, Vt
+from scipy.ndimage import gaussian_filter
 from scipy.spatial.transform import Rotation
 
 
@@ -19,6 +20,15 @@ def normals(points):
     n = np.cross(dx, dy)
     n[1] *= -1
     return n / np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-12)
+
+
+def key_shape(mesh, shape, tick, track_extent):
+    mesh.GetPointsAttr().Set(vectors(shape), tick)
+    mesh.GetNormalsAttr().Set(vectors(normals(shape)), tick)
+    if track_extent:
+        mesh.GetExtentAttr().Set(
+            vectors(np.array([shape.min((0, 1, 2)), shape.max((0, 1, 2))])), tick
+        )
 
 
 @lru_cache(maxsize=1)
@@ -200,6 +210,35 @@ def guard_crossing_height(world, faces, lo, hi, rim=0.0):
     return quads[near, :, 2].min() - hi[2]
 
 
+def separate_fold(world, laid, pinch_index, ticks_to_release, extra_radius):
+    # Correct opposing sheets around the right pad while preserving its two
+    # contact vertices. Distances are in metres in the workbench frame.
+    middle = world.mean(axis=0)
+    pad = middle[pinch_index]
+    distance = np.linalg.norm(world - pad, axis=-1).max(axis=0)
+    early = ease(ticks_to_release - 1) if extra_radius else 0.0
+    radius = 0.023 + extra_radius * early
+    taper = 0.001 - 0.0008 * early
+    weight = ease((radius - distance) / taper)
+    weight *= ease((np.linalg.norm(middle - pad, axis=-1) - 0.002) / 0.004)
+    # The fold unloads along a straight path to laid. Constrain both
+    # endpoints so the displacement stays inside the patch as the jaw opens.
+    rest_pad = laid.mean(axis=0)[pinch_index]
+    rest_distance = np.linalg.norm(laid - rest_pad, axis=-1).max(axis=0)
+    rest_weight = ease((0.025 - rest_distance) / 0.002)
+    weight *= 1 - ease(1 - ticks_to_release) * (1 - rest_weight)
+    smooth = gaussian_filter(middle, (0.7, 0.7, 0), mode="nearest")
+    dy, dx = np.gradient(smooth, axis=(0, 1))
+    normal = np.cross(dx, dy)
+    normal /= np.maximum(np.linalg.norm(normal, axis=-1, keepdims=True), 1e-12)
+    gap = ((world[0] - world[1]) * normal).sum(axis=-1)
+    shift = (weight * np.clip((0.00185 - gap) / 2, 0, 0.001))[..., None] * normal
+    support = np.minimum(0, world[..., 2].min(axis=0))
+    world[0] += shift
+    world[1] -= shift
+    world[..., 2] += np.maximum(0, support - world[..., 2].min(axis=0))
+
+
 def create(g, path, mat, item, motion, ident, bindings, poses):
     rest, u, v = rest_shape(item, ident)
     flip = getattr(item, "flip", False)
@@ -342,6 +381,22 @@ def create(g, path, mat, item, motion, ident, bindings, poses):
             keyframes.add(last + 17)
     # USD interpolates between samples, so explicitly key the undeformed sheet either side of contact.
     guard_exit_plan = None
+    # On the mat the contents support the film. Work in table coordinates:
+    # the releasing wrist still rotates as the jaws unload, especially after
+    # a turnover, but that rotation must not rock the resting contents.
+    landing = 0 in patches and 1 in patches
+    if landing:
+        release, pickup = patches[1][1], patches[0][0]
+        rest_c, rest_rot = poses[release + 8]
+        laid = rest.copy()
+        if flip:
+            laid[..., 2] += inverted_offset
+        laid = laid @ rest_rot.T + rest_c
+        floor = 0 if flip else 0.00034
+        laid[..., 2] += np.maximum(0, floor - laid[..., 2].min(axis=0))
+        distance = np.linalg.norm(rest[0, ..., :2] - item.anchor(1)[:2], axis=-1)
+        free_sheet = ease((distance - 0.012) / 0.034)[..., None]
+        keyframes.update(range(release - 3, pickup + 1))
     guard = chute_guard(g.s) if 0 in patches else None
     if guard is not None:
         free_edge = ease(
@@ -455,10 +510,37 @@ def create(g, path, mat, item, motion, ident, bindings, poses):
             overhang = (shape @ rot[0]).max() + c[0] - edge
             if overhang > 1e-8:
                 shape -= ease((f - patches[0][1]) / ticks) * overhang * rot[0]
-        mesh.GetPointsAttr().Set(vectors(shape), int(f))
-        mesh.GetNormalsAttr().Set(vectors(normals(shape)), int(f))
-        if flip:
-            mesh.GetExtentAttr().Set(
-                vectors(np.array([shape.min((0, 1, 2)), shape.max((0, 1, 2))])), int(f)
-            )
+        if landing and release - 3 <= f < pickup:
+            world = shape @ rot.T + c
+            if f <= release:
+                # The filled body takes the load first. Preserve both contacts
+                # at the jaw and taper the displacement through the loose rim.
+                support_weight = ease((f - release + 3) / 3) * free_sheet
+                world += support_weight * (laid - world)
+                if ident in (1, 3, 9, 13, 31):
+                    index = mesh.GetPrim().GetCustomDataByKey("rightPadVertices")[0]
+                    # P009's approach crosses one more grid strip before the weld folds inward.
+                    separate_fold(
+                        world, laid, divmod(index, nx), release - f,
+                        0.00275 if ident == 9 else 0.0,
+                    )
+                if f == release:
+                    released_fold = world - laid
+            elif f <= release + 4:
+                # The pinched fold relaxes once in 80 ms, without spring recoil.
+                world = laid + (1 - ease((f - release) / 4)) * released_fold
+            else:
+                # Film starts taking tension again only as the other jaws close.
+                world = laid + ease((f - pickup + 3) / 3) * (world - laid)
+            shape = (world - c) @ rot
+        key_shape(mesh, shape, int(f), flip)
+        if landing and flip and release <= f < release + 7:
+            # USD interpolates local points linearly while its parent rotates.
+            # Bake the supported shape through that rotation at shutter substeps.
+            for offset_tick in range(1, 8):
+                tick = f + offset_tick / 8
+                matrix = np.asarray(mesh.ComputeLocalToWorldTransform(tick))
+                world = laid + (1 - ease((tick - release) / 4)) * released_fold
+                local = (world - matrix[3, :3]) @ matrix[:3, :3].T
+                key_shape(mesh, local, tick, True)
     return mesh
